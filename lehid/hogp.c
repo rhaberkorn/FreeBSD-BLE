@@ -106,7 +106,7 @@ void hogp_notify(void *sc, int charid, unsigned char *buf, size_t len);
 #define REPORT_REFERENCE 0x2908
 #define CLIENT_CONFIGURATION 0x2902
 
-#define MAXRIDMAP 10
+#define MAXRIDMAP 20
 struct hogp_ridmap{
 	int cid;
 	int rid;
@@ -337,15 +337,45 @@ void hogp_init(struct service *service, int s)
 	stmt = get_stmt("SELECT chara_id FROM ble_chara INNER JOIN reftable ON ble_chara.uuid=reftable.uuid INNER JOIN iservice ON iservice.service_id=ble_chara.service_id;");
 	serv->nrmap = 0;
 	while((error = sqlite3_step(stmt)) == SQLITE_ROW){
-		int report_type;
+		int report_type, i;
 		cid = sqlite3_column_int(stmt, 0);
 		btuuid16(REPORT_REFERENCE, &uuid);
 		le_char_desc_read(s, cid, &uuid, buf, sizeof(buf), 0);
-		serv->rmap[serv->nrmap].cid = cid;
-		serv->rmap[serv->nrmap].rid = buf[0];
-		report_type = serv->rmap[serv->nrmap].type = buf[1];		
+		report_type = buf[1];
 		printf("CharID: %x ReportID:%d ReportType:%d\n", cid,
 		       buf[0], buf[1]);
+		/*
+		 * A peripheral may list the same Report characteristic twice,
+		 * once under the primary HID service and again under the
+		 * service it includes, with both entries resolving to the very
+		 * same GATT handle. A Logitech MX Keys Mini does exactly that:
+		 * it declares 18 reports where it really has 9.
+		 *
+		 * rmap[] holds MAXRIDMAP of them, this loop never checked, and
+		 * rmap[] is the last member of the struct -- so the extra
+		 * entries went straight past the end of the malloc().
+		 *
+		 * Keep the first of each (report ID, type): either cid reaches
+		 * the same attribute, so which one is kept makes no difference.
+		 * register_notify() already dedups the same way, by handle.
+		 */
+		for (i = 0; i < serv->nrmap; i++)
+			if (serv->rmap[i].rid == buf[0] &&
+			    serv->rmap[i].type == report_type)
+				break;
+		if (i < serv->nrmap)
+			continue;
+		/*
+		 * And never write past the array, whatever the peripheral says.
+		 */
+		if (serv->nrmap >= MAXRIDMAP) {
+			printf("rmap full at %d, ignoring report %d type %d\n",
+			    MAXRIDMAP, buf[0], report_type);
+			continue;
+		}
+		serv->rmap[serv->nrmap].cid = cid;
+		serv->rmap[serv->nrmap].rid = buf[0];
+		serv->rmap[serv->nrmap].type = report_type;
 		serv->nrmap++;
 		if(report_type == 1){
 			register_notify(cid, service, s);
@@ -379,7 +409,12 @@ void hogp_process_report(struct hogp_service *serv, unsigned char *buf)
 		    (h.kind != hid_input))
 			continue;
 		page = HID_PAGE(h.usage);		
-		val = hid_get_data(buf, &h);
+		/*
+		 * buf[0] holds the report ID. libusbhid only skips that byte
+		 * (pos starts at 8) when the descriptor defines report IDs;
+		 * without them (rid 0) the data starts right after it.
+		 */
+		val = hid_get_data(rid != 0 ? buf : buf + 1, &h);
 		
 		/*
 		 * When the input field is an array and the usage is specified
@@ -624,10 +659,18 @@ void hogp_process_report(struct hogp_service *serv, unsigned char *buf)
 
 	
 }
+/*
+ * Room for the biggest report that can reach us: le_event() reads the whole
+ * PDU into 50 bytes, so the report itself is at most that minus the handle.
+ */
+#define HOGP_MAXREPORT	64
+
 void hogp_notify(void *sc, int charid, unsigned char *buf, size_t len)
 {
 	int i;
 	struct hogp_service *serv = sc;
+	unsigned char rep[HOGP_MAXREPORT];
+	size_t n;
 	int rid;
 	int page;
 	rid = -1;
@@ -637,6 +680,30 @@ void hogp_notify(void *sc, int charid, unsigned char *buf, size_t len)
 			break;
 		}
 	}
-	buf[1] = rid;
-	hogp_process_report(serv, buf+1);
+	/* [handle:2][report...]: without the handle there is nothing to do. */
+	if (len < 2)
+		return;
+	/*
+	 * le_event() reads every notification into the same 50 byte buffer on
+	 * the stack and nothing clears it in between, while
+	 * hogp_process_report() is given no length and simply walks the report
+	 * map, calling hid_get_data() for every field in it. A report shorter
+	 * than its map says therefore had the tail of the PREVIOUS
+	 * notification parsed as if the peripheral had just sent it.
+	 *
+	 * Copy what actually arrived into a zeroed buffer instead: a field
+	 * that did not come reads as zero, which is a key not pressed and an
+	 * axis that did not move. A full report is copied verbatim and behaves
+	 * exactly as before -- which is why this is a copy and not a length
+	 * check against hid_report_size(): nothing that works today can start
+	 * being rejected. It also stops us writing the report ID into the
+	 * caller's buffer, which is what buf[1] = rid did.
+	 */
+	memset(rep, 0, sizeof(rep));
+	rep[0] = rid;
+	n = len - 2;
+	if (n > sizeof(rep) - 1)
+		n = sizeof(rep) - 1;
+	memcpy(rep + 1, buf + 2, n);
+	hogp_process_report(serv, rep);
 }

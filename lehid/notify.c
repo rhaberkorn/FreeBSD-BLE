@@ -38,7 +38,7 @@ static int numdispatcher;
 int register_notify(int cid, struct service *serv, int s)
 {
 	static sqlite3_stmt *queryhandle;
-	struct notify_dispatcher *d;
+	struct notify_dispatcher *d, *nd;
 	unsigned char buf[50];
 	uuid_t uuid;
 
@@ -48,12 +48,21 @@ int register_notify(int cid, struct service *serv, int s)
 		printf("QUERYHANDLE\n" );
 		return -1;
 	}
-	numdispatcher++;
-	dispatcher = realloc(dispatcher, numdispatcher*(sizeof(*dispatcher)));
-	if(dispatcher == NULL){
+	/*
+	 * Grow first, commit after: bumping the count before the realloc left
+	 * dispatcher NULL with numdispatcher > 0 if it ever failed, and
+	 * notify_handler() walks that array on every notification -- so the
+	 * failure path was a NULL dereference. Assigning the result straight
+	 * to dispatcher also dropped the only pointer to the handlers already
+	 * registered.
+	 */
+	nd = realloc(dispatcher, (numdispatcher + 1) * sizeof(*dispatcher));
+	if (nd == NULL) {
 		printf("ENOMEM\n");
 		return -1;
 	}
+	dispatcher = nd;
+	numdispatcher++;
 	d = &dispatcher[numdispatcher -1];
 	d->cid = cid;
 	d->serv =serv;
@@ -63,6 +72,18 @@ int register_notify(int cid, struct service *serv, int s)
 	d->property = sqlite3_column_int(queryhandle, 1);
 
 	sqlite3_reset(queryhandle);
+
+	/*
+	 * The HOGP heuristics may add the same characteristic twice:
+	 * dispatching both would process every report twice.
+	 */
+	for (int i = 0; i < numdispatcher - 1; i++) {
+		if (dispatcher[i].handle == d->handle) {
+			printf("NOTIFY: handle 0x%04x already registered\n", d->handle);
+			numdispatcher--;
+			return 0;
+		}
+	}
 
 	/*
 	 * NOTE: This will write the CCCD (0x2902) attribute (by its handly of course)
