@@ -1,0 +1,54 @@
+.\" 
+.\" Copyright (c) 2026 Bram Ton
+.\" 
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\" 
+.Dd December 21, 2026
+.Dt LIBATT 3
+.Os
+.Sh NAME
+.Nm libatt
+.Nd Bluetooth ATT routines
+.Sh SYNOPSIS
+.In att.h
+.Ft "struct att_session *"
+.Fn att_open "bdaddr_t const *l" "bdaddr_t const *r" "uint8_t addr_type"
+.Sh DESCRIPTION
+The Attribute Protocol (ATT) facilitates discovering, reading, and writing of attributes.
+An attribute consists of the following properties:
+.Bl -bullet
+.It
+Handle
+.It
+Type (UUID)
+.It
+Value
+.It
+Permissions
+.El
+
+Valid handles are within the range 0x001-0xFFFF.
+.Fn att_read_multi
+can only read fixed-length values.
+Return values are truncated at ATT_MTU-1
+.Sh EXAMPLES
+Shows how to use the iterator for the ATT_READ_MULTIPLE_VARIABLE_RSP.
+.Bd -literal -offset indent
+r = att_read_multi_var(ss, handles,nhandle, buf, nbuf);
+att_multiv_iter_init(&it, buf, r);
+for (i = 0; i < nhandles; i++) {
+	if ((s = att_multiv_iter_next(&it, &e)) != 0) 
+		break;
+	if (e->truncated)
+		/* Use ATT_READ_BLOB_REQ for remaining octets */
+	/* use e */
+}
+.Ed
+.Sh STANDARDS
+ATT is defined in Part F of the Bluetooth specification.
+.Sh NOTES
+ATT_SIGNED_WRITE_CMD is not implemented.
+.Sh SEE ALSO
+.Xr bluetooth 3
+.Sh AUTHORS
+.An Bram Ton Aq Mt bram@cbbg.nl
