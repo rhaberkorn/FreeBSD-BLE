@@ -36,6 +36,8 @@ struct att_session {
 	bool mtu_done; /* mtu exchange already done */
 	uint8_t *rsp;
 	bool busy;
+	att_notify_cb_t *notify_cb;
+	void *notify_ctx;
 };
 
 static ssize_t att_transaction(struct att_session *ss,
@@ -47,6 +49,7 @@ static int att_send(struct att_session *ss, const uint8_t *pdu, size_t len);
 static ssize_t att_recv(struct att_session *ss, const struct timespec *tend);
 static void att_uuid_to_wire(uint8_t *buf, const uuid_t *uuid, size_t size);
 static void att_uuid_from_wire(uuid_t *uuid, const uint8_t *buf, size_t size);
+static void att_dispatch(struct att_session *ss, size_t len);
 
 /* Bluetooth Base UUID 00000000-0000-1000-8000-00805F9B34FB */
 /* Should add to libbluetooth somewhere (see also sdp.c) */
@@ -73,11 +76,38 @@ att_uuid_is16(const uuid_t *u)
 	}
 }
 
-static int
-att_notify(uint8_t *rsp)
+static void
+att_dispatch(struct att_session *ss, size_t len)
 {
-	printf("Received notification, handle: %x,%x\n", rsp[0], rsp[1]);
-	return (0);
+	if (len < 3)
+		return;
+
+	const uint8_t opc = ss->rsp[0];
+	if (opc == ATT_OP_HANDLE_NTF || opc == ATT_OP_HANDLE_IND) {
+		if (ss->notify_cb != NULL) {
+			ss->notify_cb(ss->notify_ctx, le16dec(ss->rsp + 1),
+					ss->rsp + 3, len - 3, false);
+		}
+		if (opc == ATT_OP_HANDLE_IND) {
+			const uint8_t pdu = ATT_OP_HANDLE_CFM;
+			att_send(ss, &pdu, 1);
+		}
+	}
+
+	if (opc == ATT_OP_MULTI_HANDLE_NTF && ss->notify_cb != NULL) {
+		size_t off = 1; /* skip the opcode */
+		/* each tuple: handle(2), length(2), value(length) */
+		while (len - off >= 4) {
+			const uint16_t handle = le16dec(ss->rsp + off);
+			off += 2;
+			const uint16_t vlen = le16dec(ss->rsp + off);
+			off += 2;
+			const size_t n = MIN(vlen, len - off);
+			ss->notify_cb(ss->notify_ctx, handle, ss->rsp + off,
+					n, n < vlen);
+			off += n;
+		}
+	}
 }
 
 struct att_session *
@@ -177,6 +207,49 @@ att_close(struct att_session *ss)
 		free(ss);
 	}
 
+}
+
+int
+att_set_notify_cb(struct att_session *ss, att_notify_cb_t *cb, void *ctx)
+{
+	if (ss == NULL) {
+		errno = EINVAL;
+		return (-1);
+	}
+
+	ss->notify_cb = cb;
+	ss->notify_ctx = ctx;
+	return (0);
+}
+
+int
+att_process(struct att_session *ss)
+{
+	ssize_t n;
+	if (ss == NULL) {
+		errno = EINVAL;
+		return (-1);
+	}
+
+	if (ss->busy) {
+		errno = EBUSY;
+		return (-1);
+	}
+
+	if (ss->fatal != 0) {
+		errno = ss->fatal;
+		return (-1);
+	}
+
+	n = att_recv(ss, NULL); /* NULL: don't wait */
+	if (n < 0)
+		return (-1);
+
+	/* value points into ss->rsp: block requests from the callback */
+	ss->busy = true;
+	att_dispatch(ss, n);
+	ss->busy = false;
+	return (0);
 }
 
 int
@@ -627,9 +700,11 @@ att_transaction(struct att_session *ss, const uint8_t *pdu, size_t pdulen,
 			goto fail;
 		}
 
-		/* Notification */
-		if (ss->rsp[0] == ATT_OP_HANDLE_NTF)
-		       att_notify(ss->rsp + 1);
+		/* Notification/Indication */
+		if (ss->rsp[0] == ATT_OP_HANDLE_NTF ||
+				ss->rsp[0] == ATT_OP_HANDLE_IND ||
+				ss->rsp[0] == ATT_OP_MULTI_HANDLE_NTF) 
+		       att_dispatch(ss, n);
 	}
 fail:
 	ss->busy = false;
@@ -714,7 +789,8 @@ att_recv(struct att_session *ss, const struct timespec *tend)
 			return (-1);
 		}
 		if (r == 0) {
-			errno = ETIMEDOUT;
+			/* no deadline: nothing pending; otherwise: expired */
+			errno = (tend == NULL) ? EAGAIN : ETIMEDOUT;
 			return (-1);
 		}
 

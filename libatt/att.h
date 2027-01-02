@@ -76,6 +76,8 @@
 #define ATT_TIMO     30 /* Time out for transactions (s) */
 #define ATT_READ_TYPE_REQ_MAX (1 + 2 + 2 + 16) /* Opcode, start, end, 128-bit UUID */
 
+typedef void att_notify_cb_t(void *ctx, uint16_t handle, const uint8_t *val,
+		size_t len, bool truncated);
 struct att_session;
 struct att_info {
 	uint16_t handle;
@@ -113,6 +115,8 @@ struct att_multiv_entry {
 
 struct att_session * att_open(bdaddr_t const *l, bdaddr_t const *r, uint8_t bdaddr_type);
 void att_close(struct att_session *ss);
+int att_set_notify_cb(struct att_session *ss, att_notify_cb_t *cb, void *ctx);
+int att_process(struct att_session *ss);
 
 int att_exchange_mtu(struct att_session *ss, uint16_t mtu);
 ssize_t att_find_info(struct att_session *ss, uint16_t hstart, uint16_t hend, struct att_info *info, size_t ninfo);
